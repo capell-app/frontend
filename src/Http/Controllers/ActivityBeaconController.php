@@ -5,18 +5,23 @@ declare(strict_types=1);
 namespace Capell\Frontend\Http\Controllers;
 
 use Capell\Core\Actions\Activity\RecordActivityBucketAction;
+use Capell\Core\Actions\Activity\RecordActivitySourceAction;
 use Capell\Core\Actions\Activity\RecordActivityVisitorAction;
 use Capell\Core\Actions\SiteDomains\ResolveSiteDomainAction;
 use Capell\Core\Contracts\ActivitySettingsReader;
 use Capell\Core\Contracts\Privacy\ConsentDecisionProvider;
 use Capell\Core\Data\SiteDomains\SiteRequestTargetData;
 use Capell\Core\Enums\ActivityBucketSubjectEnum;
+use Capell\Core\Enums\ActivitySourceTypeEnum;
 use Capell\Core\Enums\ConsentCategory;
 use Capell\Core\Enums\ConsentDecision;
+use Capell\Core\Models\ActivityBucket;
 use Capell\Core\Models\Page;
 use Capell\Core\Models\PageUrl;
 use Capell\Core\Models\Site;
 use Capell\Core\Models\SiteDomain;
+use Capell\Core\Support\Activity\ActivityClickSubject;
+use Capell\Core\Support\Activity\ActivitySource;
 use Capell\Core\Support\Privacy\ConsentSettings;
 use Capell\Core\Support\Privacy\DefaultConsentDecisionProvider;
 use Capell\Frontend\Support\Http\CrawlerDetector;
@@ -37,13 +42,15 @@ final class ActivityBeaconController
         private readonly CrawlerDetector $crawlers,
         private readonly ConsentDecisionProvider $consent,
         private readonly ConsentSettings $consentSettings,
+        private readonly RecordActivitySourceAction $recordSource,
     ) {}
 
     public function __invoke(Request $request): JsonResponse
     {
         $subjectType = $request->input('type');
+        $subject = is_string($subjectType) ? ActivityBucketSubjectEnum::tryFrom($subjectType) : null;
 
-        if (! is_string($subjectType) || ActivityBucketSubjectEnum::tryFrom($subjectType) !== ActivityBucketSubjectEnum::PageView) {
+        if (! in_array($subject, [ActivityBucketSubjectEnum::PageView, ActivityBucketSubjectEnum::Click], true)) {
             return response()->json([], 204);
         }
 
@@ -61,8 +68,6 @@ final class ActivityBeaconController
         }
 
         try {
-            $subject = ActivityBucketSubjectEnum::from($subjectType);
-
             $path = $request->input('path');
 
             if (! is_string($path)
@@ -72,6 +77,12 @@ final class ActivityBeaconController
                 || str_contains($path, '?')
                 || str_contains($path, '#')
             ) {
+                return response()->json([], 204);
+            }
+
+            $clickNames = $subject === ActivityBucketSubjectEnum::Click ? $this->clickNames($request) : [];
+
+            if ($subject === ActivityBucketSubjectEnum::Click && $clickNames === []) {
                 return response()->json([], 204);
             }
 
@@ -100,7 +111,21 @@ final class ActivityBeaconController
                 return response()->json([], 204);
             }
 
+            if ($subject === ActivityBucketSubjectEnum::Click) {
+                $keys = array_map(
+                    static fn (string $name): string => ActivityClickSubject::storableKey((int) $pageUrl->getKey(), $name),
+                    $this->servedDestinations($site, $clickNames),
+                );
+
+                foreach ($this->withinPageNameLimit($site, $language, (int) $pageUrl->getKey(), $keys) as $key) {
+                    $this->record->execute($site, $language, $subject, $key);
+                }
+
+                return response()->json([], 204);
+            }
+
             $this->record->execute($site, $language, $subject, (string) $pageUrl->getKey());
+            $this->recordArrivalSources($request, $site, $language);
 
             // A visitor marker is a pseudonymous identifier, so it needs granted analytics
             // on top of every gate above.
@@ -116,6 +141,144 @@ final class ActivityBeaconController
 
             return response()->json([], 204);
         }
+    }
+
+    /**
+     * Where the visit arrived from, which the beacon sends only with a document's first page
+     * view. It is recorded under the same consent gates as that page view, as a daily total
+     * with no visitor link. A referrer that is this site itself is not an arrival, and a value
+     * {@see ActivitySource} refuses is dropped rather than stored.
+     */
+    private function recordArrivalSources(Request $request, Site $site, string $language): void
+    {
+        $source = $request->input('source');
+
+        if (! is_array($source)) {
+            return;
+        }
+
+        $referrer = ActivitySource::referrerKey($source['referrer'] ?? null);
+
+        if ($referrer !== null && ! $this->isOwnHost($request, $site, $referrer)) {
+            $this->recordSource->execute($site, $language, ActivitySourceTypeEnum::Referrer, $referrer);
+        }
+
+        $campaign = ActivitySource::campaignKey(
+            $source['utm_source'] ?? null,
+            $source['utm_medium'] ?? null,
+            $source['utm_campaign'] ?? null,
+        );
+
+        if ($campaign !== null) {
+            $this->recordSource->execute($site, $language, ActivitySourceTypeEnum::Campaign, $campaign);
+        }
+    }
+
+    /** Whether a host is the requested host or one of the site's domains, with or without `www.`. */
+    private function isOwnHost(Request $request, Site $site, string $host): bool
+    {
+        $bare = static fn (string $name): string => (string) preg_replace('~\Awww\.~', '', rtrim(strtolower($name), '.'));
+        $own = [$bare($request->getHost())];
+
+        foreach ($site->siteDomains as $siteDomain) {
+            if (is_string($siteDomain->domain) && $siteDomain->domain !== '') {
+                $own[] = $bare($siteDomain->domain);
+            }
+        }
+
+        return in_array($bare($host), $own, true);
+    }
+
+    /**
+     * The batch's valid click names, in order. A name a genuine beacon could never send is
+     * dropped rather than stored, so a crafted request cannot record free text; a batch over
+     * the limit is refused whole.
+     *
+     * @return list<string>
+     */
+    private function clickNames(Request $request): array
+    {
+        $names = $request->input('names');
+
+        if (! is_array($names) || ! array_is_list($names) || count($names) > ActivityClickSubject::MAX_NAMES) {
+            return [];
+        }
+
+        return array_values(array_filter(
+            array_map(ActivityClickSubject::normalise(...), $names),
+            static fn (?string $name): bool => $name !== null,
+        ));
+    }
+
+    /**
+     * A same-site path is kept only when it is the address of one of the site's pages: any
+     * other path can carry a token or a person's name (`/password/reset/…`, `/users/jane`),
+     * and a forged beacon could otherwise store any path it liked. Such a click counts as
+     * `link`. Other names pass through unchanged.
+     *
+     * @param  list<string>  $names
+     * @return list<string>
+     */
+    private function servedDestinations(Site $site, array $names): array
+    {
+        $normalise = static fn (string $path): string => rtrim($path, '/') ?: '/';
+        $paths = array_values(array_unique(array_map(
+            $normalise,
+            array_filter($names, static fn (string $name): bool => str_starts_with($name, '/')),
+        )));
+
+        if ($paths === []) {
+            return $names;
+        }
+
+        $served = array_flip(array_map(strval(...), PageUrl::query()
+            ->where('site_id', $site->getKey())
+            ->whereIn('url', $paths)
+            ->whereNull('type')
+            ->enabled()
+            ->pluck('url')
+            ->all()));
+
+        return array_map(
+            static fn (string $name): string => str_starts_with($name, '/')
+                ? (isset($served[$normalise($name)]) ? $normalise($name) : 'link')
+                : $name,
+            $names,
+        );
+    }
+
+    /**
+     * The click keys that may be counted now: every key the page's current bucket already
+     * holds, and new keys only while the bucket has room for them.
+     *
+     * @param  list<string>  $keys
+     * @return list<string>
+     */
+    private function withinPageNameLimit(Site $site, string $language, int $pageUrlId, array $keys): array
+    {
+        $seen = array_flip(array_map(strval(...), ActivityBucket::query()
+            ->where('site_id', $site->getKey())
+            ->where('language', $language)
+            ->where('subject_type', ActivityBucketSubjectEnum::Click)
+            ->where('bucket_started_at', RecordActivityBucketAction::bucketStart()->toDateTimeString())
+            ->where('subject_key', 'like', $pageUrlId . ' %')
+            ->pluck('subject_key')
+            ->all()));
+        $kept = [];
+
+        foreach ($keys as $key) {
+            if (! isset($seen[$key])) {
+                if (count($seen) >= ActivityClickSubject::MAX_NAMES_PER_PAGE_BUCKET) {
+                    continue;
+                }
+
+                $seen[$key] = true;
+            }
+
+            $kept[] = $key;
+        }
+
+        return $kept;
     }
 
     private function resolveSiteDomain(Request $request, string $path = '/'): SiteDomain
