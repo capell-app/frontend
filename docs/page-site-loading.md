@@ -24,7 +24,7 @@ Use this when changing `capell-app/frontend` routing, cache behaviour, runtime s
 - `SettingsMigrationProviderInterface` maps to `FrontendSettingsMigrationProvider`.
 - `FontMimeTypeResolverInterface` maps to `FontMimeTypeResolver`.
 - `FrontendResponseRendererRegistry` is scoped and registers Blade and Livewire response renderers.
-- `RenderedModelTracker` is scoped and defaults to `NullRenderedModelTracker`.
+- `RenderedModelTracker` is scoped and defaults to `CapturingRenderedModelTracker`.
   Loaders that serve a model from cache track it, because a cache hit fires no
   `retrieved` event. A tracker that also implements
   `CapturesRenderedModelIdentities` lets `PublicPageRenderDataCache` store the
@@ -60,17 +60,42 @@ Aux services:
 - `OnFrontendContextResolved` is a singleton listener.
 - The URL generator binding switches to `SiteUrlGenerator` when `capell-frontend.use_site_domain_for_urls` is true. Otherwise it uses Laravel's `UrlGenerator`.
 
+## Stored page data and changed records
+
+`PublicPageRenderDataCache` stores the data a page is rendered from (`capell-frontend.public_render_data_cache`, on by default). A stored entry is used only while every record the page shows is as it was when its request opened.
+
+- Core notes every Eloquent model loaded during the request, whatever its class.
+- When a model that a page can show is updated, deleted or restored, Core records the change once the transaction commits. The cost is the same however many pages show the record.
+- A page can show a model registered with `CapellCore::registerModels()`, or one that implements `Publishable` or `Statusable`. Saving any other model costs nothing, and a page showing it is right again when its saved data expires (`capell.cache_ttl`, 60 seconds by default).
+- Nothing is written for a table until a page has shown a record from it. The first page to do so is not stored on that visit; the next visit stores it.
+- The next visit to a page that shows it builds the page again. Other pages stay stored. One visitor builds while the others wait.
+- An entry stops being used when a record on the page reaches its `visible_from` or `visible_until`.
+- When a record comes back into public view (restored, or given new publication dates), every page is built again on its next visit, because a page stored while it was hidden may not name it. The same applies to a changed `status` on a `Statusable` model.
+- A draft row (`workspace_id` above 0) does not make live pages build again.
+
+What a package has to do:
+
+- **Register its models** with `CapellCore::registerModels()`. Stored HTML is cleared only for registered models. Without this, a visitor can keep getting the stored page after the record is edited or deleted, even though the saved page data is right.
+- **Track records served from its own cache.** Call `track()` on `RenderedModelTracker` for each one, because a cached model fires no `retrieved` event.
+- **Load what it shows as models.** Records read with `pluck()`, `toBase()` or inside `withoutEvents()` are not noted, so a change to one is not seen. Track those too.
+- **Report changes that fire no model event**, such as a query update or `saveQuietly()`. Call `CacheInvalidationRegistry::invalidateChangedModel()` with the changed model after the commit.
+- **Report a date that has passed.** Saving a record with nothing changed does not report one. Pass the unchanged `Publishable` record to the same method from a scheduled command. Core then dispatches `FrontendSurrogateKeysInvalidated`, so a package that stores HTML can withdraw the pages showing it. A model on Core's own schedule (`SchedulesPublication`) needs nothing more.
+
+A package that stores HTML should also listen for `FrontendSurrogateKeysInvalidated`: Core dispatches it with the `site-{id}` key when a `Publishable` record is restored.
+
 ## Runtime manifest contributors
 
 `ResolveFrontendRuntimeAction` owns the generic Blade, Livewire, and Inertia runtime decision. Optional packages that need extra public frontend runtime flags should not be referenced directly from `capell/frontend`; they should implement `Capell\Frontend\Contracts\FrontendRuntimeManifestContributor` and tag the implementation with `FrontendRuntimeManifestContributor::TAG`.
 
 Contributors receive the resolved `FrontendContextReader` and mutable `FrontendRuntimeManifestData`, letting add-ons contribute runtime flags while frontend remains safe to install on its own.
 
+A package that knows a page will hold a Livewire component should still say so here, so the theme can load the runtime where it wants it. When nobody did, `CompleteLivewireRuntimeAction` looks at the finished HTML and adds Livewire's styles and script to a page that holds a component without them. It runs before the response leaves the renderer, so a stored copy is as complete as the first visitor's page. Livewire's own automatic injection is too late for that: it runs after the middleware that stores the page.
+
 ## Pipeline steps (summary)
 
 - `SiteResolveStep`: resolves the site, language, domain, and canonical page-relative path from the full URL. It assigns that path to both `FrontendState::effectiveUrl()` and `FrontendState::relativePath()` and may redirect to the default site when enabled.
 - `SetUrlGeneratorStep`: applies the frontend URL generator state for the resolved request, then restores Laravel's previous forced root and scheme when the step finishes or throws.
-- `PageResolveStep`: resolves the target page, supports wildcard routes, error page fallback, and returns 404 for bot user agents when no page is found.
+- `PageResolveStep`: resolves the target page, supports wildcard routes, error page fallback, and returns a plain 404 to crawlers when no page is found. That applies only to Capell's own page route: an address another route answers, such as `llms.txt` or a feed, is served whoever asks.
 - `LayoutResolverStep`: chooses the layout for the resolved page.
 - `ThemeResolverStep`: chooses the theme for rendering.
 - `RegisterThemeViewsStep`: registers theme view paths for Blade.
@@ -79,7 +104,7 @@ Contributors receive the resolved `FrontendContextReader` and mutable `FrontendR
 ## Error and redirect handling
 
 - Redirects short-circuit the pipeline and return immediately from the Kernel.
-- Errors also short-circuit; bots receive an immediate 404 when the page cannot be resolved.
+- Errors also short-circuit; on Capell's page route crawlers receive an immediate plain 404 when the page cannot be resolved. It is never stored, so the next person still gets the site's own not-found page.
 
 ## Config toggles
 

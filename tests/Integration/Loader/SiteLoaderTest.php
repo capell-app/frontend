@@ -3,10 +3,12 @@
 declare(strict_types=1);
 
 use Capell\Core\Enums\MediaCollectionEnum;
+use Capell\Core\Enums\UrlTypeEnum;
 use Capell\Core\Facades\CapellCore;
 use Capell\Core\Models\Language;
 use Capell\Core\Models\Media;
 use Capell\Core\Models\Page;
+use Capell\Core\Models\PageUrl;
 use Capell\Core\Models\Site;
 use Capell\Core\Models\SiteDomain;
 use Capell\Core\Models\Theme;
@@ -389,6 +391,7 @@ it('tracks cached site media theme media and loaded relations while preserving d
         ->create();
     $image = Media::factory()->model($site)->collection(MediaCollectionEnum::Image)->create();
     $logo = Media::factory()->model($site)->collection(MediaCollectionEnum::Logo)->create();
+    $logoInverted = Media::factory()->model($site)->collection(MediaCollectionEnum::LogoInverted)->create();
     $themeMedia = Media::factory()->model($theme)->collection(MediaCollectionEnum::Image)->create();
 
     $cachedSite = $site->fresh(['language', 'media', 'theme.media', 'blueprint', 'translations', 'siteDomains']);
@@ -424,8 +427,26 @@ it('tracks cached site media theme media and loaded relations while preserving d
 
     expect($loadedSite->image?->is($image))->toBeTrue()
         ->and($loadedSite->logo?->is($logo))->toBeTrue()
+        ->and($loadedSite->logoInverted?->is($logoInverted))->toBeTrue()
         ->and($loadedSite->theme?->media->contains('id', $themeMedia->id))->toBeTrue()
         ->and($store->tracked(Site::class))->toBeGreaterThanOrEqual(1)
-        ->and($store->tracked(Media::class))->toBeGreaterThanOrEqual(3)
+        ->and($store->tracked(Media::class))->toBeGreaterThanOrEqual(4)
         ->and($store->tracked(Theme::class))->toBeGreaterThanOrEqual(1);
+});
+
+it('links another language of a page to the address that answers', function (): void {
+    $english = Language::factory()->english()->createOne();
+    $french = Language::factory()->french()->createOne();
+    $languages = Language::query()->whereKey([$english->id, $french->id])->get();
+    $site = Site::factory()->language($english)->withTranslations($languages)->createOne();
+    $page = Page::factory()->site($site)->withTranslations($languages, ['title' => 'Hours'])->createOne();
+    $current = $page->pageUrls()->where('language_id', $french->id)->sole();
+    $other = static fn (string $url, array $with): PageUrl => tap($current->replicate()->forceFill(['url' => $url, ...$with]), static fn (PageUrl $row): bool => $row->saveQuietly());
+    $rows = [$other('/off', ['status' => false]), $other('/moved', ['type' => UrlTypeEnum::Redirect]), $current];
+    $page->setRelation('pageUrls', new EloquentCollection($rows))->load('blueprint');
+    $page->pageUrls->load('siteDomain');
+
+    $links = collect(SiteLoader::pageLanguages($site, $english, $page))->pluck('url', 'id');
+
+    expect($links->get($french->id))->toBe($current->fullUrl());
 });

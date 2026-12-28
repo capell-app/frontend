@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace Capell\Frontend\Support\Loader;
 
 use Capell\Core\Contracts\Pageable;
+use Capell\Core\Enums\MediaCollectionEnum;
 use Capell\Core\Facades\CapellCore;
 use Capell\Core\Models\Language;
+use Capell\Core\Models\PageUrl;
 use Capell\Core\Models\Site;
 use Capell\Core\Models\SiteDomain;
 use Capell\Core\Models\Translation;
@@ -120,24 +122,11 @@ class SiteLoader
 
         $fromCache = true;
 
-        $site = CapellCore::rememberCache($key, function () use ($site, $language, &$fromCache): ?Site {
+        $site = CapellCore::rememberCache($key, function () use ($site, &$fromCache): ?Site {
             $fromCache = false;
 
-            $relations = [
-                'language',
-                'media',
-                'theme.media',
-                'blueprint',
-            ];
-
-            if ($site->isRelation('navigations')) {
-                $relations['navigations'] = fn (Relation $query): Relation => $query->where(
-                    fn (Builder $query): Builder => $query->where('language_id', $language->id)
-                        ->orWhereNull('language_id'),
-                );
-            }
-
-            return $site->loadMissing($relations);
+            // Menus stay out: the package that owns them clears its own copies, and cannot reach one in here.
+            return $site->loadMissing(['language', 'media', 'theme.media', 'blueprint']);
         });
 
         if ($fromCache && $site !== null) {
@@ -196,7 +185,8 @@ class SiteLoader
                     $url = null;
 
                     if (! isset($page->blueprint->meta['accessible']) || $page->blueprint->meta['accessible'] !== false) {
-                        $url = $page->pageUrls->firstWhere('language_id', $siteLanguage->id);
+                        // Only an address that answers: not a redirect row, not one that is switched off.
+                        $url = $page->pageUrls->first(static fn (PageUrl $address): bool => (int) $address->language_id === (int) $siteLanguage->id && $address->type === null && $address->status);
                         $url = $url?->full_url;
                     }
 
@@ -295,12 +285,18 @@ class SiteLoader
             }
         }
 
-        foreach (['image', 'logo', 'logoInverted'] as $relation) {
+        $mediaCollections = [
+            'image' => MediaCollectionEnum::Image,
+            'logo' => MediaCollectionEnum::Logo,
+            'logoInverted' => MediaCollectionEnum::LogoInverted,
+        ];
+
+        foreach ($mediaCollections as $relation => $collection) {
             if ($site->relationLoaded($relation)) {
                 continue;
             }
 
-            $site->setRelation($relation, $site->media->firstWhere('collection_name', $relation));
+            $site->setRelation($relation, $site->media->firstWhere('collection_name', $collection->value));
 
             if ($site->{$relation} !== null) {
                 resolve(RenderedModelTracker::class)->track($site->{$relation});

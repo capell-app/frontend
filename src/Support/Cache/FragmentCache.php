@@ -5,6 +5,10 @@ declare(strict_types=1);
 namespace Capell\Frontend\Support\Cache;
 
 use Capell\Core\Support\Cache\CacheOrigin;
+use Capell\Core\Support\Cache\CapellCacheManager;
+use Capell\Core\Support\Database\ConcurrencyErrors;
+use Capell\Frontend\Contracts\FrontendContextReader;
+use Capell\Frontend\Enums\FrontendRenderAudience;
 use Closure;
 use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Contracts\Cache\Repository;
@@ -29,6 +33,16 @@ final class FragmentCache
         int $ttlSeconds = self::DEFAULT_TTL,
         array $surrogateKeys = [],
     ): mixed {
+        if (resolve(CapellCacheManager::class)->ignoresStoredCopies()) {
+            return $callback();
+        }
+
+        // A preview can show words that are not published, so it neither leaves nor takes a visitor's fragment.
+        if (app()->bound(FrontendContextReader::class)
+            && resolve(FrontendContextReader::class)->renderPayload()->renderAudience === FrontendRenderAudience::Preview) {
+            return $callback();
+        }
+
         return $this->rememberVersioned($this->namespace(), $key, CacheOrigin::discriminator(), $callback, $ttlSeconds, $surrogateKeys);
     }
 
@@ -243,7 +257,9 @@ final class FragmentCache
             $store->lock('fragment:surrogate:lock:' . hash('sha256', $mapKey), 30)->block(1, $callback);
 
             return true;
-        } catch (Throwable) {
+        } catch (Throwable $throwable) {
+            ConcurrencyErrors::rethrow($throwable);
+
             // Fragment caching must fail open for the public response. Callers
             // publish only from inside this section, so a failed lock cannot
             // leave a value that the surrogate map does not enumerate.

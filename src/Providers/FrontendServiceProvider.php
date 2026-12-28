@@ -19,9 +19,12 @@ use Capell\Core\Facades\CapellCore;
 use Capell\Core\Models\Page;
 use Capell\Core\Models\PageUrl;
 use Capell\Core\Octane\Resettable;
+use Capell\Core\Support\Assets\FinishedStylesheetRegistry;
+use Capell\Core\Support\Cache\CapellCacheManager;
 use Capell\Core\Support\Extensions\ExtensionContributionReceiptContext;
 use Capell\Core\Support\Extensions\ExtensionContributionReceiptRegistry;
 use Capell\Core\Support\Extensions\ExtensionOrderingAudit;
+use Capell\Core\Support\Install\ApplicationInstallation;
 use Capell\Core\Support\Migration\MigrationFilesystem;
 use Capell\Core\Support\Migration\MigrationFilesystemInterface;
 use Capell\Core\Support\Packages\AbstractPackageServiceProvider;
@@ -44,6 +47,7 @@ use Capell\Frontend\Actions\BuildPublicMediaAssetDataAction;
 use Capell\Frontend\Actions\BuildPublicNeighborLinkDataAction;
 use Capell\Frontend\Actions\BuildPublicPageAssetDataAction;
 use Capell\Frontend\Actions\BuildPublicPageResultsContentDataAction;
+use Capell\Frontend\Actions\FillPublicDateFormatAction;
 use Capell\Frontend\Actions\Fragments\ResolvePublicFragmentContentVersionAction;
 use Capell\Frontend\Actions\GetLayoutContainerWidthAction;
 use Capell\Frontend\Actions\WarmCriticalFrontendPagesAction;
@@ -148,9 +152,12 @@ use Capell\Frontend\Support\Cache\PreChangeInvalidationSnapshots;
 use Capell\Frontend\Support\Cache\PublicPageRenderDataCache;
 use Capell\Frontend\Support\Cache\PublicRenderDataCacheDependencyRegistry;
 use Capell\Frontend\Support\Cache\PublicUrlMissCache;
+use Capell\Frontend\Support\Cache\RenderedModelChangeLog;
+use Capell\Frontend\Support\Cache\RenderedModelChangeObserver;
 use Capell\Frontend\Support\Cache\Resolvers\MediaTranslationCacheDependencyResolver;
 use Capell\Frontend\Support\Cache\Resolvers\PageableTranslationCacheDependencyResolver;
 use Capell\Frontend\Support\Cache\Resolvers\SiteTranslationCacheDependencyResolver;
+use Capell\Frontend\Support\Cache\RetrievedModelRecorder;
 use Capell\Frontend\Support\Cache\TranslationCacheDependencyRegistry;
 use Capell\Frontend\Support\Components\FrontendComponentRegistrar;
 use Capell\Frontend\Support\Components\FrontendComponentRegistry;
@@ -159,6 +166,7 @@ use Capell\Frontend\Support\Error\ErrorPageManifestStore;
 use Capell\Frontend\Support\Error\ErrorPagePathResolver;
 use Capell\Frontend\Support\Error\ErrorPageRegenerationQueue;
 use Capell\Frontend\Support\Error\ErrorPageRegenerationScope;
+use Capell\Frontend\Support\Error\RedirectOldFileAddress;
 use Capell\Frontend\Support\Font\FontMimeTypeResolver;
 use Capell\Frontend\Support\Fragments\EncryptedPublicFragmentReferenceCodec;
 use Capell\Frontend\Support\Fragments\FrontendInteractionTargetCapabilityContributor;
@@ -174,7 +182,7 @@ use Capell\Frontend\Support\Locale\VisitorLanguageCookie;
 use Capell\Frontend\Support\Logging\FrontendLogger;
 use Capell\Frontend\Support\Maintenance\MaintenanceManifestStore;
 use Capell\Frontend\Support\Maintenance\MaintenancePagePathResolver;
-use Capell\Frontend\Support\ModelServing\NullRenderedModelTracker;
+use Capell\Frontend\Support\ModelServing\CapturingRenderedModelTracker;
 use Capell\Frontend\Support\Pagination\StatelessPaginationResolver;
 use Capell\Frontend\Support\Privacy\PrivacyRuntimeRenderHook;
 use Capell\Frontend\Support\Privacy\PrivacyRuntimeScript;
@@ -212,11 +220,15 @@ use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Cache\Repository;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Container\Container as LaravelContainer;
+use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Contracts\View\Factory;
+use Illuminate\Cookie\Middleware\EncryptCookies;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Filesystem\Filesystem;
+use Illuminate\Foundation\Exceptions\Handler;
 use Illuminate\Http\Request;
 use Illuminate\Pipeline\Pipeline;
 use Illuminate\Routing\Router;
@@ -224,6 +236,7 @@ use Illuminate\Routing\UrlGenerator as LaravelUrlGenerator;
 use Illuminate\Support\Facades\Blade;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\View;
@@ -242,6 +255,10 @@ final class FrontendServiceProvider extends AbstractPackageServiceProvider
 
     public function packageRegistered(): void
     {
+        $this->registerRenderedModelChanges();
+        // After every provider has started, so a format the application sets in its own provider counts too.
+        $this->app->booted(new FillPublicDateFormatAction);
+
         $this
             ->registerLoggingChannel()
             ->registerThemeRuntime();
@@ -374,6 +391,7 @@ final class FrontendServiceProvider extends AbstractPackageServiceProvider
         $this->app->scoped(PageListingCache::class);
         $this->app->scoped(PageModelCache::class);
         $this->app->scoped(PublicPageRenderDataCache::class);
+        $this->app->scoped(RenderedModelChangeLog::class);
         $this->app->scoped(PageHydrator::class);
         $this->app->bind(PublicAssetIndexData::class, static fn (Application $app, array $props): PublicAssetIndexData => BuildPublicAssetIndexDataAction::run(...$props));
         $this->app->bind(PublicHeadData::class, static fn (Application $app, array $props): PublicHeadData => BuildPublicHeadDataAction::run(...$props));
@@ -409,6 +427,12 @@ final class FrontendServiceProvider extends AbstractPackageServiceProvider
                 $registry->registerClass(FrontendRuntime::Livewire, LivewireFrontendResponseRenderer::class);
             },
         );
+
+        $this->callAfterResolving(ExceptionHandler::class, static function (ExceptionHandler $handler): void {
+            if ($handler instanceof Handler) {
+                $handler->renderable(new RedirectOldFileAddress);
+            }
+        });
 
         $this->app->bind(LaravelUrlGenerator::class, function (Application $application): LaravelUrlGenerator {
             $routes = $application->make(Router::class)->getRoutes();
@@ -471,7 +495,9 @@ final class FrontendServiceProvider extends AbstractPackageServiceProvider
         $this->app->make(Dispatcher::class)->listen(InstalledRuntimeRefreshed::class, $refreshFrontendRuntime);
         Blade::component(FrontendLayout::class, 'capell::layout');
         $this->registerMiddlewareAliases();
-        $this->registerErrorViewFallbackPath();
+        $this->app->booting(function (): void {
+            $this->app->make(ApplicationInstallation::class)->whenInstalled($this->registerErrorViewFallbackPath(...));
+        });
     }
 
     #[Override]
@@ -564,6 +590,13 @@ final class FrontendServiceProvider extends AbstractPackageServiceProvider
     private function registerCacheInvalidationBindings(): void
     {
         $this->app->singleton(CacheInvalidationDependencyRegistry::class);
+        // A stored key counts the patterns its process knows. A process that only reads has to know them too,
+        // or a save elsewhere clears another key and the old page stays.
+        $this->callAfterResolving(CapellCacheManager::class, static function (CapellCacheManager $cache): void {
+            foreach (CacheInvalidationDependencyRegistry::builtInPatterns() as $pattern) {
+                $cache->registerCacheInvalidationPattern($pattern);
+            }
+        });
         $this->app->singleton(PublicRenderDataCacheDependencyRegistry::class);
         $this->app->scoped(CacheInvalidationExecutor::class);
         $this->app->scoped(PageableTranslationCacheDependencyResolver::class);
@@ -583,12 +616,31 @@ final class FrontendServiceProvider extends AbstractPackageServiceProvider
         $this->app->scoped(CacheInvalidationRegistry::class);
     }
 
+    /**
+     * Registered here, not while booting: a package that clears stored pages on
+     * the same model events boots later, and a stored render must already count
+     * as old when a visitor asks for the page it cleared.
+     */
+    private function registerRenderedModelChanges(): void
+    {
+        $recorder = new RetrievedModelRecorder;
+        $this->app->instance(RetrievedModelRecorder::class, $recorder);
+
+        Event::listen('eloquent.retrieved: *', static function (string $eventName, array $payload) use ($recorder): void {
+            if (($payload[0] ?? null) instanceof Model) {
+                $recorder->retrieved($payload[0]);
+            }
+        });
+        Event::listen(['eloquent.updated: *', 'eloquent.deleted: *'], RenderedModelChangeObserver::changed(...));
+        Event::listen('eloquent.restored: *', RenderedModelChangeObserver::restored(...));
+    }
+
     private function registerFrontendContextBindings(): void
     {
         $this->app->singleton(AdminAccessCheckerInterface::class, FilamentAdminAccessChecker::class);
         $this->app->scoped(FrontendState::class, fn (): FrontendState => new FrontendState);
         $this->app->scoped(FrontendContextReader::class, fn (Application $app): FrontendState => $app->make(FrontendState::class));
-        $this->app->scopedIf(RenderedModelTracker::class, fn (): RenderedModelTracker => new NullRenderedModelTracker);
+        $this->app->scopedIf(RenderedModelTracker::class, fn (): RenderedModelTracker => new CapturingRenderedModelTracker);
         $this->app->alias(RenderedModelTracker::class, 'capell.frontend.retrieved-model-store');
         $this->app->scoped(
             'capell.frontend.layout-container-width-resolver',
@@ -632,6 +684,8 @@ final class FrontendServiceProvider extends AbstractPackageServiceProvider
         Route::aliasMiddleware('frontend.resolve', ResolveFrontendMiddleware::class);
         Route::aliasMiddleware('frontend.application', ResolveApplicationPageContext::class);
         Route::aliasMiddleware('frontend.maintenance', ServeStaticMaintenancePage::class);
+        // Laravel signs this cookie and never encrypts it; decrypting would empty it before that middleware reads it.
+        EncryptCookies::except('laravel_maintenance');
         Route::aliasMiddleware('workspace.context', NullWorkspaceContextMiddleware::class);
 
         return $this;
@@ -710,6 +764,8 @@ final class FrontendServiceProvider extends AbstractPackageServiceProvider
 
     private function registerTailwindAssets(): self
     {
+        $this->app->make(FinishedStylesheetRegistry::class)->register('resources/css/capell/frontend.css', dirname(__DIR__, 2) . '/publishes/styles/frontend.css');
+
         CapellCore::registerVendorAsset(
             VendorAssetData::tailwindImport('resources/css/capell-frontend.css', self::$packageName),
         );

@@ -11,11 +11,13 @@ use Capell\Frontend\Actions\RecordNotFoundRequestAction;
 use Capell\Frontend\Actions\RenderFallbackPublicViewAction;
 use Capell\Frontend\Actions\RenderFrontendUnavailableResponseAction;
 use Capell\Frontend\Contracts\FrontendKernelInterface;
+use Capell\Frontend\Support\Cache\RenderedModelChangeLog;
 use Capell\Frontend\Support\Locale\FrontendLocaleScope;
 use Capell\Frontend\Support\State\FrontendState;
 use Closure;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Livewire\Mechanisms\FrontendAssets\FrontendAssets;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
@@ -30,8 +32,21 @@ final class ResolveFrontendMiddleware
 
     public function handle(Request $request, Closure $next): Response|RedirectResponse
     {
+        return resolve(RenderedModelChangeLog::class)->whileServing(fn (): Response|RedirectResponse => $this->serve($request, $next));
+    }
+
+    /**
+     * @param  Closure(Request): Response  $next
+     */
+    private function serve(Request $request, Closure $next): Response|RedirectResponse
+    {
         $this->localeScope->restore();
         $this->state->reset();
+
+        // Livewire notes for the whole process that its script and styles are written. Each page writes its own.
+        $livewireAssets = resolve(FrontendAssets::class);
+        $livewireAssets->hasRenderedScripts = false;
+        $livewireAssets->hasRenderedStyles = false;
 
         // The site locale must not outlive this request. app()->terminating()
         // is not guaranteed to run — it does not fire under the test kernel, and
