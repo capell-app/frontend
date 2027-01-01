@@ -6,7 +6,9 @@ namespace Capell\Frontend\Actions;
 
 use Capell\Core\Models\Site;
 use Capell\Frontend\Contracts\StaticErrorPageStore;
+use Capell\Frontend\Exceptions\FrontendStylesNotBuiltException;
 use Capell\Frontend\Support\Error\ErrorPageRegenerationFingerprint;
+use Capell\Frontend\Support\Error\ErrorPageRegenerationScope;
 use Illuminate\Contracts\Cache\Lock;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Support\Facades\Cache;
@@ -33,7 +35,7 @@ use Throwable;
  * package installs, deploys) keep the default `force: true`, because code,
  * theme, or translation-file changes are invisible to the fingerprint.
  *
- * @method static void run(int $siteId, bool $force = true)
+ * @method static void run(int $siteId, bool $force = true, bool $recordIsReady = false)
  */
 class RegenerateSiteErrorPagesAction
 {
@@ -43,7 +45,7 @@ class RegenerateSiteErrorPagesAction
 
     public function __construct(private readonly ErrorPageRegenerationFingerprint $fingerprint) {}
 
-    public function handle(int $siteId, bool $force = true): void
+    public function handle(int $siteId, bool $force = true, bool $recordIsReady = false): void
     {
         if (! app()->bound(StaticErrorPageStore::class)) {
             return;
@@ -85,7 +87,7 @@ class RegenerateSiteErrorPagesAction
                 return;
             }
 
-            GenerateErrorPageCacheAction::run($site);
+            resolve(ErrorPageRegenerationScope::class)->onlyWithStyles(static fn (): array => GenerateErrorPageCacheAction::run($site, $recordIsReady));
 
             if ($currentFingerprint !== null) {
                 // Stored before the render started, so a change that lands
@@ -95,6 +97,12 @@ class RegenerateSiteErrorPagesAction
         } catch (Throwable $throwable) {
             $this->fingerprint->forget($siteId);
 
+            // A new site is made before its styles are built. The build makes these pages as it ends, and must say so
+            // when the styles are still missing then.
+            if (! $force && $this->stylesAreNotBuiltYet($throwable) && ! $this->fingerprint->hasArtefacts($siteId)) {
+                return;
+            }
+
             Log::warning('capell: error page regeneration failed', [
                 'site_id' => $siteId,
                 'exception' => $throwable->getMessage(),
@@ -102,6 +110,18 @@ class RegenerateSiteErrorPagesAction
         } finally {
             $lock?->release();
         }
+    }
+
+    private function stylesAreNotBuiltYet(Throwable $throwable): bool
+    {
+        // A failure inside a view arrives wrapped in the view's own exception.
+        for ($cause = $throwable; $cause instanceof Throwable; $cause = $cause->getPrevious()) {
+            if ($cause instanceof FrontendStylesNotBuiltException) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function currentFingerprint(Site $site): ?string

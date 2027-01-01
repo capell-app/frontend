@@ -42,6 +42,10 @@ server {
     location ~ \.php$ {
         try_files $uri =404;
         fastcgi_pass unix:/run/php/php8.4-fpm.sock;
+        # The answer after signing in carries more headers than nginx takes by
+        # default, and the visitor would see "502 Bad Gateway".
+        fastcgi_buffer_size 32k;
+        fastcgi_buffers 16 16k;
         fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;
         fastcgi_param HTTPS $https if_not_empty;
         include fastcgi_params;
@@ -190,14 +194,11 @@ Capell automatically invalidates model-aware render data and listing caches when
 To skip frontend cache reads and writes in development, add to your `.env`:
 
 ```env
-DEBUG_SKIP_CACHE=true
 CAPELL_HTML_CACHE=false
 CAPELL_WRITE_HTML_CACHE=false
 CAPELL_PUBLIC_RENDER_DATA_CACHE=false
 CAPELL_MINIFY_HTML=false
 ```
-
-`DEBUG_SKIP_CACHE=true` bypasses cache reads and writes on every request without disabling the cache system globally. This is the simplest option for local debugging.
 
 ---
 
